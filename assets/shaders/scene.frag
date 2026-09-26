@@ -11,18 +11,9 @@ out vec4 fragColor;
 uniform vec3 camPos;
 uniform float uTime;
 
-// ---- Dev-tools: перебор цветовых гамм окружения (клавиша G) ----
-// -1 — выключено, обычная запечённая по вершинам палитра зон (см.
-// Zoning::ZoneStyle::paletteIndex/SceneGeometry::GetZonePalette — там же
-// плавный блендинг МЕЖДУ зонами, которого этот принудительный оверрайд
-// НЕ даёт: он глобальный и резкий, для тестирования "как будет выглядеть
-// вся сцена целиком в такой-то гамме", а не часть обычного зонирования).
-// 0..4 — конкретная гамма из тех же 5 пресетов, ПРОДУБЛИРОВАННЫХ здесь
-// (см. kDevPaletteWall/Floor ниже) — не читаем их из C++ каждый кадр
-// уже потому, что стены/пол закрашиваются вершинным цветом при генерации
-// геометрии, а не смотрят в шейдере в текстуру/буфер палитр вообще;
-// проще держать 5 констант тут же, чем городить дополнительный uniform-
-// массив ради 5 давно фиксированных значений.
+// Dev tools: forced environment palette (P key). -1 = off (regular baked zone colors); 0..4 selects
+// one of the Zoning presets, duplicated here because zone colors are baked into vertex colors, not
+// looked up in the shader.
 uniform int devPaletteOverride;
 const vec3 kDevPaletteWall[5] = vec3[5](
     vec3(0.55, 0.35, 0.25),
@@ -39,31 +30,16 @@ const vec3 kDevPaletteFloor[5] = vec3[5](
     vec3(0.17, 0.12, 0.10)
 );
 
-// ---- Факел в руке игрока ----
-// Отдельный, ДЕШЁВЫЙ источник света: не входит в цикл настенных факелов
-// ниже и НЕ проходит через shadowedByWall() вообще — это сознательный
-// компромисс, не баг. Настенные факелы статичны, поэтому их взаимное
-// расположение со стенами не меняется, и полный тест тени там оправдан.
-// Факел игрока движется каждый кадр вместе с камерой — его физически
-// невозможно запечь заранее, а полный per-pixel raymarch ещё для одного
-// источника света на КАЖДЫЙ кадр (не важно, стоит игрок на месте или
-// нет) заметно дороже, чем того стоит: это "фонарик под ногами", а не
-// точный физический источник, ему не обязательно правильно прятаться
-// за углами на расстоянии в пару клеток от игрока.
+// Hand torch: a cheap light with no shadow test. Wall torches are static and justify the full
+// raymarch; this one moves every frame with the camera, so a raymarch per pixel costs more than it
+// is worth for a light at the player's feet.
 uniform vec3 playerLightPos;
-uniform vec3 playerLightDir;   // нормализованное направление взгляда
+uniform vec3 playerLightDir;
 uniform vec3 playerLightColor;
 uniform float playerLightIntensity;
 
-// ---- Dev-tools: статичные направленные "фонарики" (клавиша L) ----
-// В отличие от playerLightPos/Dir выше (двигаются вместе с игроком
-// каждый кадр), эти застывают там и с тем направлением, с которым были
-// созданы — см. DungeonScene::spawnDevLightAtPlayerView(). Настоящий
-// конус (в отличие от почти всенаправленного playerLight выше, см. его
-// комментарий про "ощущается как фонарик, а не факел" — тут наоборот,
-// это и должен быть узкий направленный луч, не мягкая подсветка вокруг
-// себя), без теста тени (как и playerLight — дёшево, не задание точной
-// физики, а инструмент для тестирования сцены/освещения).
+// Dev tools: static spotlights (L key): a narrow cone frozen at the direction they were created
+// with, no shadow test.
 uniform vec3 devLightPos[8];
 uniform vec3 devLightDir[8];
 uniform int devLightCount;
@@ -75,72 +51,71 @@ uniform int torchCount;
 
 uniform sampler2D mapTex;
 
-// Колонны (Шаг 2, см. src/scene/Columns.h) — для ray-vs-circle теста в
-// shadowedByWall() ниже: клетка колонны в mapTex — уже пол (см.
-// Columns::BuildColumns), поэтому сеточный тест её не видит вообще, а
-// без отдельной проверки колонна не отбрасывала бы тень совсем, хотя
-// физически перекрывает свет. MAX_COLUMNS=16 — колонны редки (обычно
-// 0-2 на карту), см. C++-сторону (DungeonScene::render()) — там же
-// защита от переполнения этого массива.
+// Mask of extinguished wall torches (pickupWallTorch()). The flame is baked into the chunk mesh and
+// ignores torchIntensity, so a 32x32 lookup texture (one texel per torch, 1.0 = lit) is updated
+// with a single glTexSubImage2D on pickup.
+uniform sampler2D uTorchLitMask;
+
+const float kTorchLitMaskSize = 32.0; // must match DungeonScene::kTorchLitMaskDim
+
+// Hand-torch viewmodel draw (same uniform as in scene.vert). It reuses the flame/particle code with
+// a reserved torchIndex = 1536, outside uTorchLitMask (32x32): texelFetch() out of range is
+// undefined, so the torchLit check must be skipped for it.
+uniform bool uIsViewmodelDraw;
+
+// Fuel of the player's current torch, 0..1: used only when uIsViewmodelDraw is true, to shrink and
+// dim the flame smoothly as fuel depletes (see the flame block below); it does not affect wall
+// torches.
+uniform float uViewmodelTorchFuel;
+
+// Columns: for the ray-vs-circle test in shadowedByWall() below. A column cell in mapTex is already
+// floor, so the grid test does not see it, and without a separate check a column would not cast a
+// shadow although it blocks light. MAX_COLUMNS = 16: columns are rare (usually 0-2 per map).
 #define MAX_COLUMNS 16
 uniform vec2 columnPos[MAX_COLUMNS];
 uniform int columnCount;
-uniform float columnRadius; // см. Columns::kColumnRadius (C++)
+uniform float columnRadius; // see Columns::kColumnRadius (C++)
 
-// ---- Тени от врагов (см. большой комментарий в shadowedByWall() ниже) ----
-// Та же схема, что и у колонн выше — маленький массив uniform'ов,
-// проверяется точным аналитическим тестом внутри shadowedByWall(), без
-// какой-либо отдельной текстуры/прохода рендера.
+// Enemy shadows (see shadowedByWall() below): the same scheme as the columns above, a small uniform
+// array checked with an exact analytical test inside shadowedByWall(), with no separate texture or
+// render pass.
 #define MAX_ENEMY_OCCLUDERS 8
 uniform vec2 enemyOccluderPosXZ[MAX_ENEMY_OCCLUDERS];
 uniform int enemyOccluderCount;
 uniform float enemyOccluderRadius;
 uniform float enemyOccluderHeight;
 
-// ---- Текстура стен (см. DungeonScene::loadWallTexture()) ----
-// wallTexEnabled=0.0, если файл не нашёлся/не загрузился при старте —
-// тогда стены рисуются старым процедурным "кирпичом" (fallback ниже),
-// чтобы отсутствие файла не превращалось в чёрные/битые стены.
+// Wall texture: wallTexEnabled = 0.0 if the file was not found or failed to load at startup; walls
+// then fall back to the procedural "brick" look, so a missing file does not turn into black or
+// broken walls.
 uniform sampler2D wallTex;
 uniform float wallTexEnabled;
-uniform float wallTexContrast; // см. DungeonScene::m_wallTexContrast
+uniform float wallTexContrast;
 
-// Сколько раз текстура повторяется на 1 игровую клетку/юнит высоты.
-// Подобрано под 256x256 текстуры пака Torment Textures — если поставить
-// текстуру с другим "родным" масштабом кладки, можно поправить эти два
-// числа, не трогая остальной шейдер.
-// texUV = uv * WALL_TEX_TILE, где uv — мировые координаты (в юнитах).
-// ЧЕМ БОЛЬШЕ множитель, тем ЧАЩЕ текстура повторяется на той же стене
-// -> кирпичи МЕЛЬЧЕ (предыдущая правка 1.0->2.0 была ошибкой в обратную
-// сторону). ЧЕМ МЕНЬШЕ множитель, тем реже повтор -> кирпичи КРУПНЕЕ.
-// 0.5 = один повтор текстуры на 2 юнита мира — кладка вдвое крупнее,
-// чем при исходных 1.0.
+// Texture repeats per world unit: texUV = uv * WALL_TEX_TILE. Tuned for the 256x256 Torment
+// Textures pack.
 const vec2 WALL_TEX_TILE = vec2(0.5, 0.5);
 
-// Дальность прорисовки/тумана — обычно 16.0 у игрока, но может быть
-// увеличена извне (см. DungeonScene::render(), DevTools.h) для
-// кинематографичных кадров в noclip. Раньше это была локальная const
-// внутри main() (RENDER_DISTANCE = 16.0) — вынесена в uniform, чтобы
-// её можно было менять с CPU без перекомпиляции шейдера.
+// Draw/fog distance: 16.0 for a regular player, can be increased from the CPU for cinematic noclip
+// shots (a uniform, so no shader recompilation is needed).
 uniform float renderDistance;
+
+// Alpha for the win monument's pedestal (a narrow matId range). The opaque pass hardcodes alpha =
+// 1.0, so this object is drawn in a separate call with GL_BLEND.
+uniform float uMonumentFadeAlpha;
 
 const vec2 MAP_SIZE =
     vec2(128.0);
 
-// ==================================================
-// �������� ����� ����� ����� �������
-// ==================================================
-
-// Зеркало WallShapes::IsLocalPointSolid (CPU, src/scene/WallShapes.cpp) —
-// при изменении формулы среза там держать в синхроне и здесь. cut: 0=None,
-// 1=SW, 2=SE, 3=NE, 4=NW (совпадает с WallShapes::CornerCut).
+// Mirrors WallShapes::IsLocalPointSolid (CPU): keep in sync if the chamfer formula changes there.
+// cut: 0 = None, 1 = SW, 2 = SE, 3 = NE, 4 = NW (matches WallShapes::CornerCut).
 bool isLocalPointSolidGLSL(float lx, float lz, int cut, float chamferSize)
 {
     if (cut == 1) return !(lx + lz < chamferSize);
     if (cut == 2) return !((1.0 - lx) + lz < chamferSize);
     if (cut == 3) return !((1.0 - lx) + (1.0 - lz) < chamferSize);
     if (cut == 4) return !(lx + (1.0 - lz) < chamferSize);
-    return true; // None — не должно сюда попадать (см. вызывающий код)
+    return true;
 }
 
 bool shadowedByWall(
@@ -164,9 +139,8 @@ bool shadowedByWall(
     vec2 dir =
         delta / dist;
 
-    // Небольшой отступ от начала и конца отрезка: не даём лучу
-    // самозатенять свою же клетку у поверхности и не спотыкаемся
-    // о клетку, в которой сидит сам источник света.
+    // A small margin at the segment's start and end: keeps the ray from self-shadowing its own
+    // surface cell and from stumbling on the cell the light source itself sits in.
     float startT =
         min(0.05, dist * 0.5);
 
@@ -182,11 +156,9 @@ bool shadowedByWall(
     vec2 p1 =
         rayStart + dir * endT;
 
-    // Колонны (см. комментарий у uniform columnPos выше) — точный
-    // ray-vs-circle тест по всему отрезку [p0,p1], независимый от грида
-    // mapTex вообще (та же идея, что и circle-vs-square коллизия игрока
-    // в PlayerController.cpp — колонна не описывается сеткой, поэтому и
-    // тест для неё отдельный, не привязанный к клеткам).
+    // Columns: an exact ray-vs-circle test over the whole [p0,p1] segment, independent of the
+    // mapTex grid (the same idea as the player's circle-vs-square collision in
+    // PlayerController.cpp: a column is not described by the grid, so its test is separate too).
     for (int ci = 0; ci < columnCount; ++ci)
     {
         vec2 seg = p1 - p0;
@@ -197,27 +169,9 @@ bool shadowedByWall(
             return true;
     }
 
-    // Враги (см. EnemyAI.h/EnemyCharacter.h) — тот же точный ray-vs-circle
-    // тест, что и у колонн выше, ПЛЮС проверка по высоте: враг, в
-    // отличие от колонны, не бесконечно высокий столб (см.
-    // enemyOccluderHeight, C++ DungeonScene::render()) — блокирует луч,
-    // только если тот в точке наибольшего сближения проходит НИЖЕ
-    // макушки врага, а не просто "где-то рядом по XZ". Без этой
-    // проверки невысокий враг блокировал бы свет от факела, висящего
-    // высоко на стене, даже когда луч физически проходит у него над
-    // головой.
-    //
-    // ИСТОРИЯ: первая версия этой фичи считала тень через отдельную
-    // растеризованную карту глубины (общий "shadow map" 1024x1024,
-    // ортокамера сверху, следующая за игроком) и сэмплировала луч в
-    // нескольких точках вдоль отрезка. На практике тонкий (радиус
-    // ~0.3) силуэт врага регулярно "проскакивал" между редкими
-    // сэмплами — тень получалась едва заметными беспорядочными пятнами,
-    // а не связной формой. Точный аналитический тест, как и у колонн,
-    // не пропускает тонкую геометрию НИКОГДА, независимо от длины
-    // отрезка — и заодно, раз он теперь часть shadowedByWall(),
-    // работает и для стен, не только для пола (эта функция вызывается
-    // для ВСЕХ поверхностей, см. общий цикл по факелам ниже).
+    // Enemies: the same exact ray-vs-circle test as columns plus a height check (an enemy is not an
+    // infinitely tall pillar). Unlike a shadow map it cannot miss the thin silhouette and works on
+    // walls too.
     for (int ei = 0; ei < enemyOccluderCount; ++ei)
     {
         vec2 seg = p1 - p0;
@@ -226,11 +180,9 @@ bool shadowedByWall(
         vec2 closest = p0 + seg * t;
         if (length(enemyOccluderPosXZ[ei] - closest) < enemyOccluderRadius)
         {
-            // t выше — параметр вдоль ТРИММИРОВАННОГО [p0,p1], не вдоль
-            // всего [rayStart,to] (см. startT/endT выше) — переводим
-            // обратно в долю полной длины луча, чтобы взять высоту в
-            // ПРАВИЛЬНОЙ точке между from.y и to.y, а не в точке,
-            // слегка сдвинутой отступами самозатенения.
+            // t above is a parameter along the trimmed [p0,p1], not the full [rayStart,to]: it is
+            // converted back to a fraction of the full ray length so the height is taken at the
+            // right point between from.y and to.y, not one shifted by the self-shadowing margins.
             float distAlongRay = startT + t * (endT - startT);
             float heightFrac = clamp(distAlongRay / dist, 0.0, 1.0);
             float rayY = mix(from.y, to.y, heightFrac);
@@ -248,15 +200,8 @@ bool shadowedByWall(
     ivec2 endCell =
         ivec2(floor(p1));
 
-    // --------------------------------------------------------
-    // Грид-трассировка (Amanatides & Woo DDA): вместо того чтобы
-    // сэмплировать луч в нескольких точках через равные интервалы
-    // (что при малом числе шагов или диагональных углах пропускает
-    // тонкие стены и даёт "кубчатые"/рваные границы теней), идём
-    // строго от клетки к клетке вдоль луча — так что ни одна
-    // клетка на пути от поверхности до источника света не может
-    // быть пропущена, независимо от расстояния или угла.
-    // --------------------------------------------------------
+    // Grid tracing (Amanatides & Woo DDA): walks strictly cell to cell so no cell between the
+    // surface and the light can be skipped, unlike sampling the ray at fixed steps.
 
     ivec2 stepDir =
         ivec2(
@@ -289,14 +234,13 @@ bool shadowedByWall(
             ? (nextBoundaryY - p0.y) / dir.y
             : BIG;
 
-    // Достаточно с запасом клеток по диагонали дальности света
-    // (свет ограничен ~8 юнитами -> максимум ~23 клетки по диагонали).
+    // Enough cells, with margin, for the light's diagonal range (the light is capped at ~8 units,
+    // so at most ~23 cells diagonally).
     const int MAX_STEPS = 48;
 
-    // t-параметр входа в ТЕКУЩУЮ клетку вдоль [p0,p1] (0 — старт луча).
-    // Обновляется в конце каждой итерации на t выхода из клетки (см.
-    // ниже) — нужен только срезанным углам, чтобы найти, в какой именно
-    // точке внутри клетки луч её пересекает (см. cutType!=0 ниже).
+    // The t parameter for entering the current cell along [p0,p1] (0 = ray start). Updated at the
+    // end of each iteration to the cell's exit t; needed only for chamfered corners, to find
+    // exactly where inside the cell the ray crosses it.
     float tEnter = 0.0;
 
     for (
@@ -329,24 +273,14 @@ bool shadowedByWall(
             int cutType = int(round(cellData.g * 255.0));
             if (cutType == 0)
             {
-                // Обычная сплошная клетка — как и раньше.
                 return true;
             }
             else
             {
-                // Срезанный угол (WallShapes) — вся клетка НЕ сплошная,
-                // проверяем математикой Шага 1 в той точке, где луч
-                // фактически проходит через эту клетку (середина
-                // отрезка [tEnter,tExit] внутри неё), а не всю клетку
-                // огулом — иначе тень так и осталась бы квадратной (см.
-                // историю правок).
-                //
-                // ВАЖНО: cellData.a — тот же флаг diagonalChainMask,
-                // что уже используется на CPU
-                // (MinimapFog::uploadMapTexture()) — 1.0, если эта
-                // клетка форсирована как часть диагональной цепочки
-                // (WallShapes::kChamferSizeChain = 0.92, иначе обычный
-                // WallShapes::kChamferSize = 0.35).
+                // Chamfered corner: the ray is tested with WallShapes' math at the point where it
+                // crosses the cell (midpoint of [tEnter, tExit]), so the shadow follows the cut.
+                // cellData.a is the diagonalChainMask flag. Known limitation: regular chamfers vary
+                // on the CPU (0.20..0.55) but the shader uses a fixed 0.35 (enemy.frag too).
                 float chamferSize = (cellData.a > 0.5) ? 0.92 : 0.35;
 
                 float tMid = clamp((tEnter + min(tExit, dist)) * 0.5, 0.0, dist);
@@ -354,8 +288,6 @@ bool shadowedByWall(
                 vec2 localXZ = hitPoint - vec2(cell);
                 if (isLocalPointSolidGLSL(localXZ.x, localXZ.y, cutType, chamferSize))
                     return true;
-                // иначе луч прошёл через вырезанный клин — не блокируем,
-                // продолжаем трассировку дальше как обычно.
             }
         }
 
@@ -379,10 +311,6 @@ bool shadowedByWall(
     return false;
 }
 
-// ==================================================
-// Hash
-// ==================================================
-
 float hash(vec2 p)
 {
     return fract(
@@ -398,10 +326,6 @@ float hash(vec2 p)
         * 43758.5453123
     );
 }
-
-// ==================================================
-// FBM
-// ==================================================
 
 float fbmNoise(vec2 p)
 {
@@ -442,9 +366,8 @@ void main()
             - camPos
         );
 
-    // RENDER_DISTANCE вынесена в uniform "renderDistance" (см. объявление
-    // выше) — 16.0 остаётся дефолтом обычного игрока (см. render()),
-    // но теперь её можно увеличить с CPU для кинематографичных кадров.
+    // The fog range comes from the renderDistance uniform (16.0 for a regular player, larger for
+    // cinematic shots).
     float FADE_START =
         renderDistance
         - 5.0;
@@ -458,12 +381,37 @@ void main()
         discard;
     }
 
-    // ==================================================
-    // �������� �������
-    // ==================================================
-
     if (vMatId > 2.5)
     {
+        // Same torchLit check as the flame, but particles encode torchIndex * 10 + slot, so the
+        // decode differs. Skipped (1.0) for the viewmodel for the same reason as above; it dims by
+        // fuel instead.
+        const float kFuelShrinkStartsBelow = 0.3; // same threshold as the flame size in scene.vert
+        const float kMinVisibleFlameFuel = 0.22;
+        float fuelBrightnessParticle =
+            uIsViewmodelDraw
+                ? mix(kMinVisibleFlameFuel, 1.0, clamp(uViewmodelTorchFuel / kFuelShrinkStartsBelow, 0.0, 1.0))
+                : 1.0;
+
+        float torchLitParticle = 1.0;
+        if (!uIsViewmodelDraw)
+        {
+            const float kParticleIdScale = 16384.0;
+            float particleKeyForLitCheck =
+                floor((vMatId - 3.0) * kParticleIdScale + 0.5);
+            float torchIdForLitCheck =
+                floor(particleKeyForLitCheck / 10.0);
+            torchLitParticle =
+                texelFetch(
+                    uTorchLitMask,
+                    ivec2(
+                        int(mod(torchIdForLitCheck, kTorchLitMaskSize)),
+                        int(torchIdForLitCheck / kTorchLitMaskSize)
+                    ),
+                    0
+                ).r;
+        }
+
         vec2 centered =
             gl_PointCoord
             - vec2(0.5);
@@ -487,18 +435,8 @@ void main()
                 pointDistance
             );
 
-        // --------------------------------------------------
-        // ������� ��������� �������.
-        //
-        // ������ ~60% �����:
-        //     ����� ������ �������.
-        //
-        // ��������� ~40%:
-        //     ������ ������.
-        //
-        // ��� life = 1.0:
-        //     ����������� ��������� ��������.
-        // --------------------------------------------------
+        // Particle lifetime fade: fully bright for the first ~60% of life, fading to nothing over
+        // the last ~40%, completely gone at life = 1.0.
 
         float lifeFade =
             1.0
@@ -542,14 +480,12 @@ void main()
                 particleAlpha
                 * lifeGlow
                 * particleFade
+                * torchLitParticle
+                * fuelBrightnessParticle
             );
 
         return;
     }
-
-    // ==================================================
-    // �����
-    // ==================================================
 
     if (vMatId > 1.5)
     {
@@ -562,6 +498,39 @@ void main()
                 * FLAME_ID_SCALE
                 + 0.5
             );
+
+        // Fuel-based brightness: 1.0 for wall torches. The hand torch dims only once 70% of the
+        // fuel is spent (kFuelShrinkStartsBelow, matches scene.vert) and never reaches 0 while
+        // raised.
+        const float kFuelShrinkStartsBelow = 0.3;
+        const float kMinVisibleFlameFuel = 0.22;
+        float fuelBrightness =
+            uIsViewmodelDraw
+                ? mix(kMinVisibleFlameFuel, 1.0, clamp(uViewmodelTorchFuel / kFuelShrinkStartsBelow, 0.0, 1.0))
+                : 1.0;
+
+        // Whether this specific torch has been extinguished: texel (torchId mod 32, torchId div 32)
+        // of the 32x32 lookup texture. Wall torches only: the viewmodel skips the check (torchId =
+        // 1536 is outside the texture, texelFetch() would be undefined).
+        if (!uIsViewmodelDraw)
+        {
+            float torchLit =
+                texelFetch(
+                    uTorchLitMask,
+                    ivec2(
+                        int(mod(torchId, kTorchLitMaskSize)),
+                        int(torchId / kTorchLitMaskSize)
+                    ),
+                    0
+                ).r;
+
+            // This block is in the opaque pass, where alpha = 0 would paint black over the wall, so
+            // discard is the only way to hide an extinguished flame.
+            if (torchLit < 0.5)
+            {
+                discard;
+            }
+        }
 
         float seed =
             hash(
@@ -600,19 +569,28 @@ void main()
                 1.0
             );
 
+        // Landmark torches ask for a blue flame with the signal vColor = (1, 0, 1); a regular torch
+        // never has g == 0 (it is always 0.60). r is ignored (it is flicker brightness, not color,
+        // see glow below).
+        bool isGuideFlame = vColor.g < 0.01 && vColor.b > 0.5;
+
         vec3 lowerColor =
-            vec3(
-                1.0,
-                0.82,
-                0.20
-            );
+            isGuideFlame
+                ? vec3(0.30, 0.55, 1.0)
+                : vec3(
+                    1.0,
+                    0.82,
+                    0.20
+                );
 
         vec3 upperColor =
-            vec3(
-                1.0,
-                0.30,
-                0.035
-            );
+            isGuideFlame
+                ? vec3(0.05, 0.15, 0.55)
+                : vec3(
+                    1.0,
+                    0.30,
+                    0.035
+                );
 
         vec3 fireColor =
             mix(
@@ -624,7 +602,8 @@ void main()
         vec3 glow =
             fireColor
             * flicker
-            * vColor.r;
+            * vColor.r
+            * fuelBrightness;
 
         float flameFade =
             1.0
@@ -651,12 +630,30 @@ void main()
         return;
     }
 
-    // ==================================================
-    // �������� ������
-    // ==================================================
-
     if (vMatId > 0.5)
     {
+        // Extinguished torches also hide their handle (discard), otherwise it would stay on the
+        // wall. Skipped for the viewmodel (torchId 1536 is outside uTorchLitMask).
+        if (!uIsViewmodelDraw)
+        {
+            const float HANDLE_ID_SCALE = 4096.0;
+            float handleTorchId =
+                floor((vMatId - 1.0) * HANDLE_ID_SCALE + 0.5);
+            float handleLit =
+                texelFetch(
+                    uTorchLitMask,
+                    ivec2(
+                        int(mod(handleTorchId, kTorchLitMaskSize)),
+                        int(handleTorchId / kTorchLitMaskSize)
+                    ),
+                    0
+                ).r;
+            if (handleLit < 0.5)
+            {
+                discard;
+            }
+        }
+
         vec3 handle =
             vColor
             * 1.15;
@@ -686,10 +683,6 @@ void main()
         return;
     }
 
-    // ==================================================
-    // ������� ���������
-    // ==================================================
-
     vec3 n =
         normalize(
             vNormal
@@ -716,12 +709,9 @@ void main()
     vec3 baseColor =
         vColor;
 
-    // Dev-tools: принудительная гамма (см. uniform devPaletteOverride
-    // выше) — ПОСЛЕ обычного vColor, чтобы полностью его перекрыть, но
-    // ДО текстуры/деталей ниже — вся дальнейшая тонировка текстуры,
-    // грязи, факелов и т.д. продолжает работать поверх новой baseColor
-    // ровно так же, как если бы это был обычный запечённый цвет зоны:
-    // ничего в остальном шейдере трогать не пришлось.
+    // Dev tools: the forced palette replaces the regular vColor after it is read but before the
+    // texture/detail below, so all following texture/grime/torch tinting works on the new baseColor
+    // exactly as with a regular baked zone color; nothing else in the shader has to change.
     if (devPaletteOverride >= 0)
     {
         baseColor =
@@ -733,44 +723,32 @@ void main()
     float detail =
         1.0;
 
-    // ==================================================
-    // �����
-    // ==================================================
-
+    // The torus has no texture, but the monument does: both branches below (wall and floor) are
+    // excluded only for the torus (the narrow range 0.3..0.4); the win button's pedestal (0.2) does
+    // not fall into it and gets the regular texture/pattern like any other wall/floor.
+    if (!(vMatId > 0.3 && vMatId < 0.4))
+    {
     if (abs(n.y) < 0.5)
     {
+        // Applies the stone wall texture to any geometry with a vertical normal (abs(n.y) < 0.5
+        // separates wall from floor by the normal, not by object type).
         if (wallTexEnabled > 0.5)
         {
-            // ---- Настоящая текстура (str_*.bmp, Torment Textures) ----
             vec2 texUV = uv * WALL_TEX_TILE;
             vec3 texColor = texture(wallTex, texUV).rgb;
 
-            // Контраст-стретч ВОКРУГ серой точки, ДО умножения на тон
-            // стены и свет. Без этого деталь текстуры (перепады
-            // кладки/трещин) сжимается тусклым ambient/факельным
-            // светом ниже по шейдеру в узкий диапазон яркости, а
-            // ASCII-квантователь в AsciiEffect.cpp тогда использует
-            // лишь горстку самых тёмных символов рампы из полусотни
-            // доступных — картинка "разливается" в однородный серый.
-            // wallTexContrast=1.0 — без изменений, см.
-            // DungeonScene::m_wallTexContrast.
+            // Contrast stretch around gray before the wall tone and light: without it the dim
+            // lighting leaves the ASCII quantizer only a few dark ramp characters. wallTexContrast
+            // = 1.0 leaves it unchanged.
             texColor = clamp(
                 (texColor - vec3(0.5)) * wallTexContrast + vec3(0.5),
                 0.0,
                 1.0
             );
 
-            // Тонируем сэмпл базовым цветом стены (baseColor — либо
-            // обычный запечённый vColor, либо, если включён dev-tools
-            // оверрайд гаммы (см. devPaletteOverride выше), уже
-            // подменённый принудительный цвет; раньше здесь было именно
-            // vColor напрямую — из-за этого клавиша G перекрашивала
-            // пол, но НЕ стены: этот блок тут же переписывал baseColor
-            // обратно из необновлённого vColor, стирая оверрайд), а не
-            // заменяем его целиком — так освещение факелами/дальний
-            // туман ниже по шейдеру продолжают работать без изменений:
-            // текстура даёт форму (кладка/трещины/ржавчина), baseColor —
-            // общий тон.
+            // Tint with baseColor (baked vColor, or the forced palette color) instead of replacing
+            // it, so lighting and fog keep working. It must read baseColor, not vColor, or the P
+            // key would recolor the floor but not the walls.
             baseColor =
                 texColor
                 * (
@@ -778,10 +756,8 @@ void main()
                     / vec3(0.55, 0.35, 0.25)
                 );
 
-            // Та же процедурная плесень/грязь поверх настоящей
-            // текстуры — прячет регулярность тайлинга и держит общее
-            // "сырое подземелье" настроение независимо от того, какую
-            // именно картинку сюда подставили.
+            // The same procedural moss/grime on top of the real texture: hides tiling regularity
+            // and keeps the damp-dungeon mood whichever image is plugged in.
             float mossNoise =
                 hash(
                     floor(
@@ -822,9 +798,7 @@ void main()
         }
         else
         {
-            // ---- Fallback: старый процедурный "кирпич" ----
-            // Срабатывает, только если wallTex не загрузился (файл не
-            // найден и т.п.) — см. DungeonScene::loadWallTexture().
+            // Fallback: the procedural "brick" look, used only if wallTex failed to load.
             vec2 scaled =
                 uv
                 * vec2(
@@ -944,10 +918,6 @@ void main()
         }
     }
 
-    // ==================================================
-    // ���
-    // ==================================================
-
     else
     {
         vec2 tileUv =
@@ -1056,10 +1026,7 @@ void main()
             1.0
             - grout * 0.6;
     }
-
-    // ==================================================
-    // �������������� �����������
-    // ==================================================
+    }
 
     float grain =
         fbmNoise(
@@ -1072,14 +1039,9 @@ void main()
     baseColor *=
         grain;
 
-    // ==================================================
-    // Ambient
-    // ==================================================
-
-    // Вернул исходные 0.05 — 0.14 давало слишком светлую картинку и
-    // убивало тёмную атмосферу подземелья. За читаемость текстуры в
-    // тени теперь отвечают wallTexContrast и WALL_TEX_TILE выше, а не
-    // общая яркость сцены.
+    // Kept at 0.05: 0.14 made the image too bright and killed the dungeon's dark atmosphere.
+    // Texture readability in shadow is handled by wallTexContrast and WALL_TEX_TILE above, not by
+    // overall scene brightness.
     float ambient =
         0.05;
 
@@ -1087,10 +1049,6 @@ void main()
         baseColor
         * ambient
         * detail;
-
-    // ==================================================
-    // ������
-    // ==================================================
 
     for (
         int i = 0;
@@ -1166,45 +1124,18 @@ void main()
                 * 0.35
             );
 
-        // Perf: skip torches whose contribution is already far below what
-        // a person could ever perceive (near-black either way, shadowed
-        // or not) before paying for the expensive shadow raymarch below.
-        // Kept deliberately extreme/conservative (not the earlier 0.004)
-        // so the flicker term (±~0.18 over time, see `flicker` above)
-        // can never push a torch back and forth across this threshold —
-        // that was producing a visible "light snapping on/off" bug for
-        // torches sitting near the old cutoff.
+        // Perf: skip torches whose contribution is already imperceptible before the expensive
+        // shadow raymarch. The threshold is deliberately low so flicker cannot make the light snap
+        // on and off.
         if (attenuation * ndotl < 0.0008)
         {
             continue;
         }
 
-        // NOTE: a per-rank cutoff ("only the nearest N torches get a
-        // shadow test, the rest are always unshadowed") was tried here
-        // and reverted — as the player moves, a torch's distance rank
-        // can flip from inside to outside that cutoff between one frame
-        // and the next, which makes an occluded torch instantly jump
-        // from "correctly dark behind the wall" to "fully lit" (or back)
-        // — a visible pop/flash. Every torch that reaches this point now
-        // gets the same, consistent shadow test; see DungeonScene.h for
-        // the real fix (MAX_ACTIVE_TORCHES lowered) instead.
-        //
-        // Фикс бага "линии от факелов накладываются друг на друга,
-        // выглядит странно на полу": shadowedByWall() — это ОДИН
-        // геометрический луч на факел, поэтому его граница тень/свет —
-        // идеально резкая линия. Там, где такие резкие линии от ДВУХ
-        // РАЗНЫХ факелов пересекаются на полу, это читается как
-        // отчётливый крест/шов, а не как естественный переход. Вместо
-        // дорогого софтшадоу (несколько лучей на факел — на слабом
-        // железе не вариант, см. DungeonScene.h::MAX_ACTIVE_TORCHES)
-        // размываем саму точку старта луча небольшим шумом,
-        // привязанным к мировым координатам (стабилен во времени — не
-        // мерцает при неподвижной камере) И к индексу факела i (шум
-        // разных факелов НЕ коррелирован — иначе все резкие границы
-        // просто сдвинулись бы синхронно на одну и ту же величину,
-        // ничего не решив). Даёт узкую зашумлённую (dithered) полосу
-        // вместо чёткой линии — тот же приём, что и Bayer-дизеринг в
-        // ascii_post.frag, только не в экранном, а в мировом пространстве.
+        // No per-rank cutoff ("only the nearest N torches cast shadows"): ranks flip as the player
+        // moves and shadows would pop; the cost lever is MAX_ACTIVE_TORCHES. Since one ray gives a
+        // perfectly sharp shadow edge, the ray origin is jittered by world-space noise seeded per
+        // torch, giving a narrow dithered band instead of a crisp line (as in ascii_post.frag).
         float shadowJitter =
             (hash(vWorldPos.xz * 41.0 + float(i) * 17.0) - 0.5) * 0.3;
         vec3 shadowRayFrom =
@@ -1230,19 +1161,15 @@ void main()
             * detail;
     }
 
-    // ==================================================
-    // Факел в руке игрока — см. комментарий у uniform playerLightPos
-    // выше: без shadowedByWall(), поэтому дешёвый (не масштабируется с
-    // MAX_ACTIVE_TORCHES и не растёт по стоимости от количества
-    // настенных факелов вообще).
-    // ==================================================
+    // The hand torch: no shadowedByWall(), so it is cheap: it does not scale with
+    // MAX_ACTIVE_TORCHES, and its cost does not grow with the number of wall torches.
 
     {
         vec3 toFrag = vWorldPos - playerLightPos;
         float pDist = length(toFrag);
 
-        // Жёсткая внешняя граница дальности — просто чтобы не тратить
-        // остаток формулы там, где вклад и так уже пренебрежимо мал.
+        // A hard outer distance cutoff, to skip the rest of the formula where the contribution is
+        // already negligible.
         if (pDist < 12.0)
         {
             vec3 toFragDir = toFrag / max(pDist, 0.0001);
@@ -1255,12 +1182,9 @@ void main()
 
             if (pNdotl > 0.001)
             {
-                // Мягкий "конус фонарика" -> "ощущается как фонарик"
-                // (жалоба) — сделали ПОЧТИ всенаправленным, как и
-                // положено настоящему факелу: было mix(0.35, 1.0, ...),
-                // теперь разница между "вокруг" и "куда смотрю" совсем
-                // небольшая (0.85 -> 1.0), просто лёгкий акцент вперёд,
-                // а не выраженный луч.
+                // Nearly omnidirectional, as a real torch should be: the difference between "all
+                // around" and "where I am looking" is small (0.85 -> 1.0), just a slight forward
+                // accent, not a flashlight-like beam.
                 float facing =
                     clamp(
                         dot(playerLightDir, toFragDir),
@@ -1274,16 +1198,14 @@ void main()
                         smoothstep(-0.2, 0.9, facing)
                     );
 
-                // Коэффициент затухания (у настенных факелов — 0.35);
-                // 0.13 — было 0.09 ("слишком ярко", уменьшили и дальность
-                // тоже, не только интенсивность) — играть с этим числом,
-                // если нужно короче/длиннее в среднем по всем направлениям.
+                // Falloff coefficient (0.35 for wall torches). Tune this number for a
+                // shorter/longer average range in all directions.
                 float pFalloff =
                     1.0
                     / (1.0 + pDist * pDist * 0.13);
 
-                // Небольшое мерцание для атмосферы, не синхронное с
-                // настенными факелами (свой сдвиг фазы 3.7).
+                // A slight flicker for atmosphere, not in sync with the wall torches (its own phase
+                // offset of 3.7).
                 float pFlicker =
                     0.9 + 0.1 * sin(uTime * 11.0 + 3.7);
 
@@ -1306,15 +1228,8 @@ void main()
         }
     }
 
-    // ==================================================
-    // Dev-tools: статичные направленные фонарики (см. uniform devLightPos
-    // выше) — та же формула, что и у факела в руке, но: настоящий узкий
-    // конус (cone ниже, а не мягкий forwardBoost 0.85->1.0), без
-    // мерцания (это инструмент, не огонь) и с более пологим затуханием
-    // по дистанции (0.03 вместо 0.13 у ручного факела) — рассчитан на
-    // то, чтобы дотягиваться через часть комнаты/коридора, а не только
-    // на пару шагов вокруг игрока.
-    // ==================================================
+    // Dev tools: static spotlights use the hand torch formula with a real narrow cone, no flicker
+    // and a gentler falloff (0.03 vs 0.13) to reach across a room.
 
     for (
         int i = 0;
@@ -1363,10 +1278,9 @@ void main()
                 1.0
             );
 
-        // Настоящий конус: снаружи ~0 (не 0.85, как у мягкого ручного
-        // факела) — за пределами примерно 56° от оси луч уже не даёт
-        // ничего, полная яркость — примерно в пределах 32° от оси,
-        // между ними — мягкий, но заметный край.
+        // A real cone: ~0 outside it. Beyond roughly 56 degrees off-axis the beam gives nothing,
+        // within roughly 32 degrees it is at full brightness, with a soft but noticeable edge in
+        // between.
         float cone =
             smoothstep(0.55, 0.85, facing);
 
@@ -1382,13 +1296,13 @@ void main()
         float dAtten =
             dFalloff
             * cone
-            * 2.0; // интенсивность — заметно ярче ручного факела, это же "прожектор"/инструмент, а не фитилёк
+            * 2.0; // intensity: noticeably brighter than the hand torch (a spotlight tool, not a wick)
 
         if (dAtten * dNdotl > 0.0008)
         {
             lit +=
                 baseColor
-                * vec3(0.90, 0.95, 1.0) // холодный тон — специально отличается от тёплого факела/фонарика, чтобы дев-свет визуально не путался с обычным освещением сцены
+                * vec3(0.90, 0.95, 1.0)
                 * dNdotl
                 * dAtten
                 * detail;
@@ -1426,9 +1340,15 @@ void main()
             1.0
         );
 
+    // "Monument dissolves": see uMonumentFadeAlpha above. A narrow range (0.05..0.5) so it does not
+    // affect the rest of the regular opaque geometry, whose matId is exactly 0.0.
+    float outAlpha = 1.0;
+    if (vMatId > 0.05 && vMatId < 0.5)
+        outAlpha = uMonumentFadeAlpha;
+
     fragColor =
         vec4(
             lit,
-            1.0
+            outAlpha
         );
 }

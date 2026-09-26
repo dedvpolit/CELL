@@ -8,32 +8,31 @@ layout(location = 3) in float aMatId;
 uniform mat4 view;
 uniform mat4 projection;
 uniform float uTime;
-// Same camera-position uniform already uploaded for scene.frag's `camPos`
-// (see DungeonScene::cacheUniformLocations() / render()) — reused here so
-// the particle branch below no longer needs a per-vertex 4x4 matrix
-// inverse just to recover where the camera is.
+// camPos: the same camera-position uniform already uploaded for scene.frag (see
+// DungeonScene::cacheUniformLocations()/render()), reused here so the particle branch does not need
+// a per-vertex 4x4 matrix inverse to recover the camera position.
 uniform vec3 camPos;
 
-// ---- Факел-viewmodel в руке игрока (см. PlayerTorchViewmodel.h) ----
-// true ТОЛЬКО во время отрисовки этой конкретной модели — она передаёт
-// свою геометрию в системе координат КАМЕРЫ (aPos/aNormal — фиксированные
-// локальные смещения вида "0.3 влево, 0.6 вниз, 0.4 вперёд", а не мировые
-// координаты), поэтому здесь нужно сперва восстановить настоящие мировые
-// pos/normal через обратную матрицу вида — это ВСЕГДА корректно определено
-// (view — это твёрдое движение (поворот+перенос), у него всегда есть
-// обратная), в отличие от прежних попыток вручную считать "право"/"верх"
-// через cross() направления взгляда, которые дважды вырождались в NaN на
-// экстремальных углах. Заодно — раз позиция/нормаль восстанавливаются из
-// ТЕКУЩЕЙ матрицы вида, которая уже включает и yaw, и pitch, и покачивание
-// камеры — факел автоматически следует за ЛЮБЫМ поворотом камеры (в т.ч.
-// "вверх-вниз"), без единой строчки отдельной анимации.
+// Hand-torch viewmodel (PlayerTorchViewmodel.h): true only while drawing it. Its geometry is fixed
+// camera-space offsets, so world position/normal are reconstructed through the inverse view matrix
+// (always invertible, unlike the cross()-based basis that produced NaN at extreme angles); it
+// therefore follows yaw, pitch and bob for free.
 uniform bool uIsViewmodelDraw;
-// Посчитана один раз на CPU (см. DungeonScene::render()), а не здесь на
-// каждой вершине — inverse(view) в шейдере одинакова для всех ~250 вершин
-// этой модели, вычислять её 250 раз вместо одного было бы просто лишней
-// работой GPU без всякой пользы.
+// Computed once on the CPU: inverse(view) is the same for every vertex of this model (~250), so
+// computing it per vertex would be wasted GPU work.
 uniform mat4 uInvView;
 uniform vec2 uViewmodelSway;
+
+// The player torch's fuel (same meaning and 0..1 range as uViewmodelTorchFuel in scene.frag), used
+// here to physically shrink the flame geometry as fuel depletes, not only to dim its color in the
+// fragment stage.
+uniform float uViewmodelTorchFuel;
+
+// "Unreliable vision": one specific torch's flame trembles. torchId == uGlitchTorchIndex && uTime <
+// uGlitchTorchUntilTime triggers a sharp random jolt of the flame geometry on top of the regular
+// flicker. -1 = no glitch active (nothing is checked).
+uniform float uGlitchTorchIndex;
+uniform float uGlitchTorchUntilTime;
 
 out vec3 vNormal;
 out vec3 vColor;
@@ -51,60 +50,40 @@ float hash(vec2 p)
 
 void main()
 {
-    // Локальные копии атрибутов — во всех ветках ниже используется ИМЕННО
-    // pos/normal/matId, не aPos/aNormal/aMatId напрямую, чтобы одна и та же
-    // логика (флейм-анимация, обычная геометрия) одинаково работала и для
-    // обычной мировой геометрии, и для viewmodel-факела, различие — только
-    // в блоке ниже.
     vec3 pos = aPos;
     vec3 normal = aNormal;
     float matId = aMatId;
 
     if (uIsViewmodelDraw)
     {
-        // Небольшое покачивание — "инерция" при повороте + лёгкое дыхание
-        // в покое (см. DungeonScene::render(), uViewmodelSway — считается
-        // там на CPU простой скалярной арифметикой: разница текущего и
-        // сглаженного yaw, никаких cross()/базисов, так что вырождаться
-        // здесь нечему). Применяется К ЛОКАЛЬНЫМ координатам (в системе
-        // камеры), ДО восстановления мировой позиции через uInvView —
-        // поэтому "право"/"вверх" здесь буквально X/Y локальной системы,
-        // а не какие-то заново считаемые направления.
+        // Slight sway (turning inertia plus idle breathing) from uViewmodelSway, computed on the
+        // CPU with scalar math and applied to camera-space coordinates before the world
+        // reconstruction, so nothing here can degenerate.
         vec3 swayedPos = aPos;
         swayedPos.x += uViewmodelSway.x;
         swayedPos.y += uViewmodelSway.y;
 
         pos = (uInvView * vec4(swayedPos, 1.0)).xyz;
         normal = mat3(uInvView) * aNormal;
-        // Зарезервированное смещение +10.0 (см. PlayerTorchViewmodel.cpp)
-        // снимаем здесь же — дальше по функции matId снова в тех же
-        // диапазонах (1.5..2.5 пламя, обычная геометрия), что и для
-        // остальной сцены, никакой отдельной ветки материалов не нужно.
+        // The reserved +10.0 offset is subtracted here: for the rest of the function matId is back
+        // in the same ranges as the rest of the scene (1.5..2.5 flame, regular geometry), so no
+        // separate material branch is needed.
         matId -= 10.0;
     }
-
-    // ==================================================
-    // Огонь
-    //
-    // matId:
-    // 2.0 + torchIndex / 100
-    // ==================================================
 
     if (matId > 1.5 && matId < 2.5)
     {
         const float FLAME_RADIUS = 0.10;
 
-        // normal ����� �������� ��������� ��������
-        // ����� ������ �������� 1.
         vec3 local =
             normal;
 
-        // ��������������� ����� �����.
         vec3 center =
             pos
             - normal * FLAME_RADIUS;
 
-        // ID ������ (2x ����� ��� MAX_TORCHES = 1024).
+        // Torch ID scale: the index is encoded as matId = 2.0 + torchIndex / 4096, which leaves
+        // room for MAX_TORCHES = 1024 with margin (the range stays below 2.5).
         const float FLAME_ID_SCALE =
             4096.0;
 
@@ -130,17 +109,12 @@ void main()
                 + seed * 1.5
             );
 
-        // ������� ����� �������.
         float upper =
             smoothstep(
                 0.0,
                 0.85,
                 max(local.y, 0.0)
             );
-
-        // ==================================================
-        // ����������
-        // ==================================================
 
         float stretch =
             1.0
@@ -155,10 +129,6 @@ void main()
                 )
             );
 
-        // ==================================================
-        // ������
-        // ==================================================
-
         float squeeze =
             1.0
             - upper * 0.16
@@ -169,10 +139,6 @@ void main()
                 + local.y * 8.0
                 + seed * 11.0
             );
-
-        // ==================================================
-        // ����������� � �������
-        // ==================================================
 
         float swayX =
             (
@@ -211,10 +177,6 @@ void main()
             upper
             *
             upper;
-
-        // ==================================================
-        // ���������� �����������
-        // ==================================================
 
         float wobble =
             sin(
@@ -258,6 +220,43 @@ void main()
                 )
             );
 
+        // Fuel-based shrink, viewmodel only (wall torches always 1.0): full size until 70% of the
+        // fuel is spent, then shrinking (kFuelShrinkStartsBelow) but never to 0
+        // (kMinVisibleFlameFuel, matched with scene.frag so geometry and brightness shrink
+        // together).
+        if (uIsViewmodelDraw)
+        {
+            const float kFuelShrinkStartsBelow = 0.3;
+            const float kMinVisibleFlameFuel = 0.22;
+            float shrinkT =
+                clamp(
+                    uViewmodelTorchFuel / kFuelShrinkStartsBelow,
+                    0.0,
+                    1.0
+                );
+            float fuelScale =
+                mix(
+                    kMinVisibleFlameFuel,
+                    1.0,
+                    shrinkT
+                );
+            animatedLocal *= fuelScale;
+        }
+
+        // "Unreliable vision": a sharp geometry jitter for one specific torch, applied on top of
+        // the regular flicker/shrink rather than replacing it, so it reads as something being wrong
+        // with this flame, not just a different animation.
+        if (torchId == uGlitchTorchIndex && uTime < uGlitchTorchUntilTime)
+        {
+            float jseed = hash(vec2(torchId + 91.0, floor(uTime * 20.0)));
+            vec3 jitter = vec3(
+                jseed - 0.5,
+                hash(vec2(jseed, torchId)) - 0.5,
+                hash(vec2(torchId, jseed)) - 0.5
+            );
+            animatedLocal += jitter * 0.09;
+        }
+
         vec3 worldPos =
             center
             + animatedLocal;
@@ -294,40 +293,13 @@ void main()
         return;
     }
 
-    // ==================================================
-    // �������� �������
-    //
-    // matId:
-    //
-    // 3.0 + (torchIndex * 10 + particleSlot) / 16384
-    //
-    // particleSlot:
-    // 0 = ������ "������" �������
-    // 1 = ������ "������" �������
-    //
-    // ��������: ������� ���� ��������� 1000 ��� ��������, �� ��� ��������
-    // ��������� torchIndex >= 100 ��� (torchIndex*10+slot) >= 1000
-    // ��������, ��� ��������� matId ��������� �� ���������� [3.0, 4.0)
-    // � ��������� torchId/particleSlot ���������������� �� ������ �����.
-    // ��-�� ����� ���������� ������ ��������� ���������� (�������,
-    // "�������") � ���������� ������. 16384 ��� ������ ��� MAX_TORCHES = 1024
-    // (16384 / 10 = 1638 ��������), ��� ��� �������.
-    //
-    // ��� ������ ����� ������, ���:
-    //
-    // lifetime = 0.85 sec
-    // spawn interval = 0.50 sec
-    //
-    // �� ���� � ������ ��������� ����� ������� ������
-    // ��� ������ ������������ 0.35 �������.
-    // ==================================================
+    // Spark particles (GL_POINTS): matId = 3.0 + (torchIndex * 10 + particleSlot) /
+    // PARTICLE_ID_SCALE with slot 0..2 (three sparks per torch at staggered phases). The scale
+    // keeps the range in [3.0, 4.0) and exactly decodable in float (16384 fits 1024 torches). A
+    // spark lives PARTICLE_LIFETIME = 0.85 s of a 1.05 s cycle.
 
     if (matId > 2.5)
     {
-        // --------------------------------------------------
-        // ������������� ID ������ � ���� �������.
-        // --------------------------------------------------
-
         const float PARTICLE_ID_SCALE = 16384.0;
 
         float particleKey =
@@ -348,10 +320,6 @@ void main()
                 10.0
             );
 
-        // --------------------------------------------------
-        // ��������� ����� ������.
-        // --------------------------------------------------
-
         const float SPAWN_INTERVAL =
     0.35;
 
@@ -360,10 +328,6 @@ const float PARTICLE_LIFETIME =
 
 const float PARTICLE_CYCLE =
     SPAWN_INTERVAL * 3.0;
-
-// --------------------------------------------------
-// ���������� ���� ������� ������.
-// --------------------------------------------------
 
 float phaseSeed =
     hash(
@@ -376,10 +340,6 @@ float phaseSeed =
 float torchPhase =
     phaseSeed
     * PARTICLE_CYCLE;
-
-// --------------------------------------------------
-// ������ slot ����������� ����� 0.35 ���.
-// --------------------------------------------------
 
 float particleClock =
     uTime
@@ -396,17 +356,12 @@ particleClock =
 float particleTime =
     particleClock;
 
-        // --------------------------------------------------
-        // ������ ������ ���� ������ 0.85 �������.
-        // ����� spawn interval = 1.0 � lifetime = 0.85
-        // ������� 0.15 ���, ����� ���� ��������� ����.
-        // --------------------------------------------------
+        // Outside its lifetime the spark is invisible: the 0.20 s left in the cycle (1.05 - 0.85)
+        // are a pause before the next spark of this slot. It is discarded by moving the vertex
+        // outside clip space.
 
         if (particleTime >= PARTICLE_LIFETIME)
         {
-            // ������� ��� ���������� �����.
-            // ������� � �� ������� clip space.
-
             vWorldPos =
                 pos;
 
@@ -437,24 +392,12 @@ float particleTime =
 
         }
 
-        // --------------------------------------------------
-        // ��������������� ������� �������.
-        // 0 = ������ ���������
-        // 1 = ����� ������
-        // --------------------------------------------------
-
         float life =
             particleTime
             /
             PARTICLE_LIFETIME;
 
         vParticleLife = life;
-
-        // --------------------------------------------------
-        // � ������ ������ ���� ��������.
-        // ��� �� ��������� ���� �������� ��������
-        // ��������� ��������� ���������.
-        // --------------------------------------------------
 
         float particleSeed =
             hash(
@@ -469,7 +412,6 @@ float particleTime =
         vec3 velocity =
             normal;
 
-        // ��������� �������������� �������� ��������.
         velocity.x +=
             (particleSeed - 0.5)
             * 0.045;
@@ -491,25 +433,14 @@ float particleTime =
                 velocity
             );
 
-        // --------------------------------------------------
-        // �������� �������.
-        // --------------------------------------------------
-
         vec3 particleOffset =
             velocity
             * particleTime;
 
-        // �������������-�������� ���������.
-        // ������� ���������� �����������, �� ��������
-        // ������ �����������.
         particleOffset.y +=
             0.18
             * particleTime
             * particleTime;
-
-        // --------------------------------------------------
-        // ��������� ��������� ��������.
-        // --------------------------------------------------
 
         particleOffset.x +=
             sin(
@@ -528,10 +459,6 @@ float particleTime =
             )
             * 0.015
             * life;
-
-        // --------------------------------------------------
-        // �������������� ����� ����� ����������.
-        // --------------------------------------------------
 
         particleOffset.x +=
             sin(
@@ -565,13 +492,6 @@ float particleTime =
         vMatId =
             matId;
 
-        // --------------------------------------------------
-        // ������ �������.
-        //
-        // � ������ ���� �������,
-        // � ����� ����� �����������.
-        // --------------------------------------------------
-
         float sizeByLife =
             mix(
                 2.20,
@@ -583,15 +503,9 @@ float particleTime =
                 )
             );
 
-        // --------------------------------------------------
-        // ���������� �� ������.
-        // --------------------------------------------------
-
-        // Perf: was `length(worldPos - (inverse(view) * vec4(0,0,0,1)).xyz)`
-        // — a full 4x4 matrix inverse computed for every single particle
-        // vertex, every frame, just to recover the camera's world position.
-        // `camPos` is the exact same value, already uploaded as a uniform
-        // for scene.frag's lighting — reused here instead of re-deriving it.
+        // Perf: camPos (already uploaded for scene.frag's lighting) is used instead of extracting
+        // the camera position from inverse(view), which would be a full 4x4 matrix inverse for
+        // every particle vertex, every frame.
         float distanceToCamera =
             length(
                 worldPos
@@ -623,10 +537,6 @@ float particleTime =
 
         return;
     }
-
-    // ==================================================
-    // ������� ���������
-    // ==================================================
 
     vNormal =
         normal;

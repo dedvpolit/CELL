@@ -10,26 +10,17 @@ out vec4 fragColor;
 uniform sampler2D minimapTex;
 uniform float minimapYawDeg;
 
-uniform sampler2D minimapFontTex;
-uniform float minimapGlyphCount;
+uniform sampler2D uiFontTex;
+uniform float uiGlyphCount;
 
-// Тот же переключатель, что и у AsciiEffect (см. AsciiEffect::setColorEnabled()/
-// DungeonScene::setColorEnabled()) — компас использует собственный шейдер, не
-// проходящий через ASCII-постпроцесс, поэтому дублирует ту же логику
-// тонировки, что и мини-карта в AsciiEffect.cpp.
+// Same toggle as AsciiEffect (color mode): the compass uses its own shader and does not go through
+// the ASCII post-process, so it applies the tint itself.
 uniform float colorEnabled;
-// УЛУЧШЕНИЕ ("на мини-карте отображать врага, если игрок его уже видел",
-// "пусть символ врага постепенно тухнет, а не сразу исчезает", "4 врага
-// по всей карте") — enemyMinimapOffset[i] уже посчитан на CPU (см.
-// Compass::render()/DungeonScene::renderCompassOverlay()) в ТОЙ ЖЕ
-// системе координат, что и off ниже (целая клетка врага минус целая
-// клетка игрока по X, и наоборот по Z). enemySpottedAlpha[i] — НЕ просто
-// 0/1 флаг: см. EnemyAI::spottedMarkerAlpha() — плавно едет от 1 к 0 в
-// последние несколько секунд "памяти" игрока об ЭТОМ конкретном враге,
-// вместо мгновенного щелчка. При 0 маркер для этого врага не рисуется
-// вообще, даже если он физически в радиусе диска. enemyCount — сколько
-// элементов массивов реально заполнено (0..kMaxEnemies).
-const int kMaxEnemies = 7; // = DungeonScene::kEnemyCount — держать в синхроне при следующем изменении числа врагов
+// enemyMinimapOffset[i]: enemy cell minus player cell on X, reversed on Z (computed on the CPU,
+// same system as off below). enemySpottedAlpha[i] fades from 1 to 0
+// (EnemyAI::spottedMarkerAlpha()); at 0 the marker is skipped. enemyCount = filled entries
+// (0..kMaxEnemies).
+const int kMaxEnemies = 7; // = DungeonScene::kEnemyCount — keep in sync if the enemy count changes
 uniform float enemySpottedAlpha[kMaxEnemies];
 uniform vec2 enemyMinimapOffset[kMaxEnemies];
 uniform int enemyCount;
@@ -39,9 +30,6 @@ const float MAP_RADIUS = 0.235;
 
 void main()
 {
-    // Compass top face / ASCII map — same algorithm as the original
-    // flat AsciiEffect minimap: disc of glyphs + circular 'O' ring border,
-    // player arrow always in the center cell, no extra decoration.
     if (vType > 1.5 && vType < 2.5) {
         vec2 local = vLocal.xz;
 
@@ -49,7 +37,6 @@ void main()
         const float ringOuterEdge = halfGrid + 1.0;
         const float marginRadius = ringOuterEdge + 1.0;
 
-        // Fit the whole disc (grid + ring + margin) exactly inside MAP_RADIUS.
         float cellSize = MAP_RADIUS / marginRadius;
 
         vec2 cellF = local / cellSize;
@@ -62,11 +49,18 @@ void main()
             discard;
 
         float glyphIdx = -1.0;
-        float matchedEnemyAlpha = 0.0; // см. блок ниже, где считается outColor — 0, если ни один враг не попал в эту клетку
+        float matchedEnemyAlpha = 0.0; // 0 if no enemy landed in this cell (see outColor below)
+        // Landmark torch cell (value 220/255 ~ 0.86, between a regular wall 170/255 ~ 0.667 and a
+        // torch 255/255 = 1.0): colored blue "*" instead of the usual orange. Stored here because
+        // glyph tinting is computed further down, outside v's scope.
+        bool isGuideTorchCell = false;
+        // "Been here before" (value 200/255 ~ 0.78, between a regular wall and a landmark torch):
+        // the perimeter wall of a pocket whose diary has been read is colored purple (#AC5CCB)
+        // instead of the usual gray. Stored here for the same reason as isGuideTorchCell.
+        bool isDiaryReadWallCell = false;
 
         if (dist <= halfGrid) {
             if (abs(off.x) < 0.5 && abs(off.y) < 0.5) {
-                // Center cell is always the player.
                 float yawRad = radians(minimapYawDeg);
                 vec2 dir = vec2(cos(yawRad), -sin(yawRad));
 
@@ -97,20 +91,10 @@ void main()
                 float gx = off.x + halfGrid;
                 float gy = halfGrid - off.y;
 
-                // УЛУЧШЕНИЕ ("на мини-карте отображать врага, если игрок
-                // его уже видел", "плавное затухание", "4 врага по всей
-                // карте") — запоминаем ТОЛЬКО alpha самого подходящего
-                // врага здесь; сам маркер рисуется/блендится ПОСЛЕ
-                // обычного глифа клетки (см. ниже, после вычисления
-                // outColor) — так можно плавно смешать его с тем, что
-                // было бы показано без маркера (туман/стена/пол/факел),
-                // а не мгновенно подменять один глиф другим. Допуск 0.5
-                // — offset тут всегда целый (считается из floor() на
-                // CPU), с запасом покрывает погрешность интерполяции
-                // между соседними фрагментами. Если случайно совпали
-                // клетки двух врагов (редкость) — берём максимальную
-                // alpha, чтобы более "свежий" контакт не терялся за
-                // уже гаснущим другим.
+                // Only the best-matching enemy's alpha is stored; the marker is blended after the
+                // cell glyph so it fades smoothly instead of swapping glyphs. The 0.5 tolerance
+                // covers interpolation error (offsets are integers). With two enemies in one cell
+                // the larger alpha wins.
                 for (int ei = 0; ei < kMaxEnemies; ei++) {
                     if (ei >= enemyCount)
                         break;
@@ -122,17 +106,26 @@ void main()
                 vec2 mapUV = (vec2(gx, gy) + 0.5) / MAP_N;
                 float v = texture(minimapTex, mapUV).r;
 
-                if (v > 0.9)
-                    glyphIdx = 3.0;      // *
-                else if (v > 0.55)
+                // A landmark torch is encoded as 220/255 ~ 0.8627, between a regular wall (170/255
+                // ~ 0.667) and a regular torch (1.0). It uses the same "*" glyph as a regular
+                // torch; the only difference is the tint below (blue instead of orange).
+                if (v > 0.95) {
+                    glyphIdx = 3.0;      // * (regular torch)
+                } else if (v > 0.8) {
+                    glyphIdx = 3.0;      // * (landmark torch)
+                    isGuideTorchCell = true;
+                } else if (v > 0.7) {
+                    glyphIdx = 1.0;      // # (pocket wall with a read diary)
+                    isDiaryReadWallCell = true;
+                } else if (v > 0.55) {
                     glyphIdx = 1.0;      // #
-                else if (v > 0.2)
+                } else if (v > 0.2) {
                     glyphIdx = 2.0;      // .
-                else
+                } else {
                     glyphIdx = -1.0;     // unexplored
+                }
             }
         } else {
-            // Circular ring border, symbol 'O' (index 12).
             float R = ringOuterEdge;
             float ax = abs(off.x);
             float ay = abs(off.y);
@@ -150,38 +143,32 @@ void main()
         vec3 outColor = vec3(0.0);
 
         if (glyphIdx >= 0.0) {
-            vec2 glyphOrigin = vec2(glyphIdx / minimapGlyphCount, 0.0);
-            vec2 glyphUV = glyphOrigin + vec2(localUV.x / minimapGlyphCount, localUV.y);
-            float mask = texture(minimapFontTex, glyphUV).r;
+            vec2 glyphOrigin = vec2(glyphIdx / uiGlyphCount, 0.0);
+            vec2 glyphUV = glyphOrigin + vec2(localUV.x / uiGlyphCount, localUV.y);
+            float mask = texture(uiFontTex, glyphUV).r;
             vec3 bwColor = vec3(step(0.5, mask));
 
-            // Та же тонировка по типу клетки/символа, что и у плоской
-            // мини-карты в AsciiEffect.cpp (см. комментарий там же):
-            // факел — оранжевый, стена — камень, пол — земля, стрелка
-            // игрока — бирюза, обводка круга — серебро.
             vec3 tint = vec3(1.0);
-            if (glyphIdx == 3.0)      tint = vec3(1.00, 0.55, 0.10); // факел
-            else if (glyphIdx == 1.0) tint = vec3(0.55, 0.55, 0.62); // стена
-            else if (glyphIdx == 2.0) tint = vec3(0.42, 0.34, 0.22); // пол
+            if (glyphIdx == 3.0)      tint = isGuideTorchCell ? vec3(0.25, 0.55, 1.0) : vec3(1.00, 0.55, 0.10);
+            else if (glyphIdx == 1.0) tint = isDiaryReadWallCell ? vec3(0.675, 0.361, 0.796) : vec3(0.55, 0.55, 0.62);
+            else if (glyphIdx == 2.0) tint = vec3(0.42, 0.34, 0.22);
             else if (glyphIdx >= 4.0 && glyphIdx <= 11.0)
-                                        tint = vec3(0.20, 0.90, 0.95); // игрок
-            else if (glyphIdx == 12.0) tint = vec3(0.62, 0.62, 0.68); // обводка
+                                        tint = vec3(0.20, 0.90, 0.95);
+            else if (glyphIdx == 12.0) tint = vec3(0.62, 0.62, 0.68);
 
             outColor = mix(bwColor, bwColor * tint, colorEnabled);
         }
 
-        // УЛУЧШЕНИЕ ("плавное затухание маркера врага") — блендим ПОВЕРХ
-        // уже готового outColor (туман/стена/пол/факел/пусто), а не
-        // подменяем glyphIdx заранее — так переход плавный: на
-        // matchedEnemyAlpha=1 полностью маркер, на 0 — полностью то, что
-        // было бы без него, и любое промежуточное значение — честная
-        // смесь обоих цветов, а не мгновенный щелчок между ними.
+        // Blended on top of the already computed outColor (fog/wall/floor/torch/empty) instead of
+        // swapping glyphIdx ahead of time, so the transition is smooth: at matchedEnemyAlpha = 1 it
+        // is fully the marker, at 0 fully what it would be without it, and any value in between is
+        // an honest mix of both colors.
         if (matchedEnemyAlpha > 0.001) {
-            vec2 glyphOrigin = vec2(26.0 / minimapGlyphCount, 0.0);
-            vec2 glyphUV = glyphOrigin + vec2(localUV.x / minimapGlyphCount, localUV.y);
-            float markerMask = texture(minimapFontTex, glyphUV).r;
+            vec2 glyphOrigin = vec2(26.0 / uiGlyphCount, 0.0);
+            vec2 glyphUV = glyphOrigin + vec2(localUV.x / uiGlyphCount, localUV.y);
+            float markerMask = texture(uiFontTex, glyphUV).r;
             vec3 markerBW = vec3(step(0.5, markerMask));
-            vec3 markerTint = vec3(0.95, 0.12, 0.12); // враг — красный, тот же тон, что и раньше у glyphIdx==26
+            vec3 markerTint = vec3(0.95, 0.12, 0.12);
             vec3 markerColor = mix(markerBW, markerBW * markerTint, colorEnabled);
             outColor = mix(outColor, markerColor, matchedEnemyAlpha);
         }
@@ -190,7 +177,6 @@ void main()
         return;
     }
 
-    // Compass body / rim.
     vec3 n = normalize(vNormal);
     float topLight = 0.55 + 0.45 * max(dot(n, vec3(0.0, 1.0, 0.0)), 0.0);
     vec3 metal = vec3(0.12, 0.12, 0.10) * topLight;

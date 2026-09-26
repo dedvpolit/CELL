@@ -1,17 +1,9 @@
 #version 330 core
 
-// ============================================================================
-// enemy.frag — освещение врага той же физикой, что и у остальной сцены
-// (см. scene.frag): полный тест тени от настенных факелов + дешёвый свет
-// в руке игрока + туман. Код теста тени скопирован ОТСЮДА ЖЕ (ShaderLoader
-// не поддерживает #include — см. его комментарий), а не переписан заново
-// — при правке формул освещения в scene.frag стоит проверить, не разошлось
-// ли что-то здесь тоже.
-//
-// В отличие от стен/пола, у врага нет текстуры — цвет приходит прямо с
-// вершины (aColor из glTF-материала, см. SkinnedModel.cpp), поэтому
-// baseColor/detail из scene.frag здесь просто заменены на vColor/1.0.
-// ============================================================================
+// Lights the enemy like the rest of the scene: full shadow test against wall torches, a cheap hand
+// light and fog. The shadow code is copied from scene.frag (no #include support in ShaderLoader):
+// keep both in sync. Color comes from vertex color (or the optional diffuse texture), not from
+// baseColor/detail.
 
 in vec3 vNormal;
 in vec3 vColor;
@@ -28,21 +20,14 @@ uniform vec3 playerLightDir;
 uniform vec3 playerLightColor;
 uniform float playerLightIntensity;
 
-// Dev-tools: статичные направленные фонарики (клавиша L) — та же
-// формула, что и в scene.frag (см. большой комментарий там про cone/
-// затухание/цвет).
 uniform vec3 devLightPos[8];
 uniform vec3 devLightDir[8];
 uniform int devLightCount;
 
-// Dev-tools: перебор цветовых гамм окружения (клавиша G, см. большой
-// комментарий у devPaletteOverride в scene.frag) — у врага нет
-// стена/пол, так что тут не подмена, а ТОНИРОВАНИЕ: домножаем
-// собственный цвет модели на отношение "новая гамма / базовая" — та же
-// формула, что и у тонировки текстуры стен в scene.frag, просто вместо
-// подмены (нечем — у модели нет отдельной "архитектуры") сдвигаем тон
-// в ту же сторону, что и вся остальная сцена, сохраняя собственную
-// светотень модели.
+// Dev tools: cycling environment palettes (P key). The enemy has no wall/floor, so this is a tint
+// rather than a swap: the model's own color is multiplied by the ratio "new palette / base
+// palette", the same formula as the wall-texture tint in scene.frag, shifting the tone in the same
+// direction as the rest of the scene while keeping the model's own shading.
 uniform int devPaletteOverride;
 const vec3 kDevPaletteWall[5] = vec3[5](
     vec3(0.55, 0.35, 0.25),
@@ -66,9 +51,8 @@ uniform float columnRadius;
 
 uniform float renderDistance;
 
-// Диффузная текстура модели (см. SkinnedModel::hasDiffuseTexture()) —
-// hasDiffuseTex=false, если модель без текстуры (тогда используется
-// только vColor, как раньше).
+// The model's diffuse texture. hasDiffuseTex = 0 uses only vColor (the C++ side currently always
+// passes 0, see the note in DungeonScene.cpp where hasDiffuseTex is set).
 uniform sampler2D diffuseTex;
 uniform float hasDiffuseTex;
 
@@ -104,9 +88,8 @@ bool shadowedByWall(
     vec2 dir =
         delta / dist;
 
-    // Небольшой отступ от начала и конца отрезка: не даём лучу
-    // самозатенять свою же клетку у поверхности и не спотыкаемся
-    // о клетку, в которой сидит сам источник света.
+    // A small margin at the segment's start and end: keeps the ray from self-shadowing its own
+    // surface cell and from stumbling on the cell the light source itself sits in.
     float startT =
         min(0.05, dist * 0.5);
 
@@ -122,11 +105,6 @@ bool shadowedByWall(
     vec2 p1 =
         rayStart + dir * endT;
 
-    // Колонны (см. комментарий у uniform columnPos выше) — точный
-    // ray-vs-circle тест по всему отрезку [p0,p1], независимый от грида
-    // mapTex вообще (та же идея, что и circle-vs-square коллизия игрока
-    // в PlayerController.cpp — колонна не описывается сеткой, поэтому и
-    // тест для неё отдельный, не привязанный к клеткам).
     for (int ci = 0; ci < columnCount; ++ci)
     {
         vec2 seg = p1 - p0;
@@ -146,15 +124,10 @@ bool shadowedByWall(
     ivec2 endCell =
         ivec2(floor(p1));
 
-    // --------------------------------------------------------
-    // Грид-трассировка (Amanatides & Woo DDA): вместо того чтобы
-    // сэмплировать луч в нескольких точках через равные интервалы
-    // (что при малом числе шагов или диагональных углах пропускает
-    // тонкие стены и даёт "кубчатые"/рваные границы теней), идём
-    // строго от клетки к клетке вдоль луча — так что ни одна
-    // клетка на пути от поверхности до источника света не может
-    // быть пропущена, независимо от расстояния или угла.
-    // --------------------------------------------------------
+    // Grid tracing (Amanatides & Woo DDA): instead of sampling the ray at a few equally spaced
+    // points (which misses thin walls and gives blocky, ragged shadow edges at low step counts or
+    // diagonal angles), walk strictly cell to cell along the ray, so no cell between the surface
+    // and the light can be skipped at any distance or angle.
 
     ivec2 stepDir =
         ivec2(
@@ -187,14 +160,13 @@ bool shadowedByWall(
             ? (nextBoundaryY - p0.y) / dir.y
             : BIG;
 
-    // Достаточно с запасом клеток по диагонали дальности света
-    // (свет ограничен ~8 юнитами -> максимум ~23 клетки по диагонали).
+    // Enough cells, with margin, for the light's diagonal range (the light is capped at ~8 units,
+    // so at most ~23 cells diagonally).
     const int MAX_STEPS = 48;
 
-    // t-параметр входа в ТЕКУЩУЮ клетку вдоль [p0,p1] (0 — старт луча).
-    // Обновляется в конце каждой итерации на t выхода из клетки (см.
-    // ниже) — нужен только срезанным углам, чтобы найти, в какой именно
-    // точке внутри клетки луч её пересекает (см. cutType!=0 ниже).
+    // The t parameter for entering the current cell along [p0,p1] (0 = ray start). Updated at the
+    // end of each iteration to the cell's exit t; needed only for chamfered corners, to find
+    // exactly where inside the cell the ray crosses it.
     float tEnter = 0.0;
 
     for (
@@ -227,24 +199,14 @@ bool shadowedByWall(
             int cutType = int(round(cellData.g * 255.0));
             if (cutType == 0)
             {
-                // Обычная сплошная клетка — как и раньше.
                 return true;
             }
             else
             {
-                // Срезанный угол (WallShapes) — вся клетка НЕ сплошная,
-                // проверяем математикой Шага 1 в той точке, где луч
-                // фактически проходит через эту клетку (середина
-                // отрезка [tEnter,tExit] внутри неё), а не всю клетку
-                // огулом — иначе тень так и осталась бы квадратной (см.
-                // историю правок).
-                //
-                // ВАЖНО: cellData.a — тот же флаг diagonalChainMask,
-                // что уже используется на CPU
-                // (MinimapFog::uploadMapTexture()) — 1.0, если эта
-                // клетка форсирована как часть диагональной цепочки
-                // (WallShapes::kChamferSizeChain = 0.92, иначе обычный
-                // WallShapes::kChamferSize = 0.35).
+                // Chamfered corner: tested with WallShapes' math at the point where the ray crosses
+                // the cell (midpoint of [tEnter, tExit]) so the shadow follows the cut. cellData.a
+                // is the diagonalChainMask flag. Known limitation: regular chamfers vary on the CPU
+                // (0.20..0.55) but this shader uses a fixed 0.35 (scene.frag too).
                 float chamferSize = (cellData.a > 0.5) ? 0.92 : 0.35;
 
                 float tMid = clamp((tEnter + min(tExit, dist)) * 0.5, 0.0, dist);
@@ -252,8 +214,6 @@ bool shadowedByWall(
                 vec2 localXZ = hitPoint - vec2(cell);
                 if (isLocalPointSolidGLSL(localXZ.x, localXZ.y, cutType, chamferSize))
                     return true;
-                // иначе луч прошёл через вырезанный клин — не блокируем,
-                // продолжаем трассировку дальше как обычно.
             }
         }
 
@@ -286,17 +246,12 @@ void main()
 {
     vec3 n = normalize(vNormal);
 
-    // Текстура (если есть) умножается на вершинный цвет — как и
-    // обычная PBR-конвенция glTF (baseColorTexture * COLOR_0). Без
-    // текстуры — просто вершинный цвет, как было раньше.
     vec3 texColor = texture(diffuseTex, vUV).rgb;
     vec3 baseColor = mix(vColor, vColor * texColor, hasDiffuseTex);
 
-    // Dev-tools: тонирование под текущую гамму (см. uniform
-    // devPaletteOverride выше) — ПОСЛЕ выбора между обычной/текстурной
-    // окраской модели, ДО освещения ниже, так что вся дальнейшая
-    // физика (факелы, дев-фонарики, туман) продолжает работать поверх
-    // уже сдвинутого тона без каких-либо других изменений в шейдере.
+    // Dev tools: tint for the current palette, after choosing between plain/textured model coloring
+    // and before the lighting below, so all following physics (torches, dev spotlights, fog) works
+    // on top of the already shifted tone without other shader changes.
     if (devPaletteOverride >= 0)
     {
         baseColor *= (kDevPaletteWall[devPaletteOverride] / vec3(0.55, 0.35, 0.25));
@@ -350,7 +305,6 @@ void main()
         lit += baseColor * torchColor[i] * ndotl * attenuation * detail;
     }
 
-    // ---- Факел в руке игрока (та же формула, что и в scene.frag) ----
     {
         vec3 toFrag = vWorldPos - playerLightPos;
         float pDist = length(toFrag);
@@ -378,7 +332,6 @@ void main()
         }
     }
 
-    // ---- Dev-tools: статичные направленные фонарики (см. scene.frag) ----
     for (int i = 0; i < 8; i++)
     {
         if (i >= devLightCount)
@@ -408,7 +361,6 @@ void main()
         }
     }
 
-    // ---- Туман (та же формула, что и в scene.frag) ----
     float dist = length(vWorldPos - camPos);
     float fogNear = 4.0;
     float fogFar = renderDistance;

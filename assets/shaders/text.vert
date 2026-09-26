@@ -1,24 +1,14 @@
 #version 330 core
 
-// ============================================================================
-// text.vert — экранный (2D, пиксельные координаты) слой текста дневников,
-// рисуемый поверх ASCII-постпроцесса тем же принципом, что и Compass (см.
-// Compass.h: "рисуется своим отдельным шейдером... после AsciiEffect::end(),
-// не проходит через основной ASCII-постпроцесс") — только здесь вместо 3D
-// геометрии компаса просто ортографическая проекция пиксель->NDC, без
-// view/projection матриц: это чисто 2D оверлей.
-//
-// См. TextRenderer.h за тем, откуда берутся aPos (уже в пикселях экрана,
-// посчитаны на CPU через stbtt_GetBakedQuad — реальная пропорциональная
-// раскладка шрифта VT323, а не сетка фиксированных клеток, как у старого
-// плоского UI-шрифта в AsciiEffect.cpp).
-// ============================================================================
+// Screen-space 2D layer (pixel coordinates) for diary text and credits, drawn after
+// AsciiEffect::end() like Compass, with its own orthographic pixel -> NDC projection. aPos is
+// computed on the CPU (TextRenderer.h) from stbtt_GetBakedQuad.
 
-layout(location = 0) in vec2 aPos;   // пиксель экрана, (0,0) = верхний левый угол
-layout(location = 1) in vec2 aUV;    // UV в атласе шрифта (для режима "глиф")
+layout(location = 0) in vec2 aPos;   // screen pixel, (0,0) = top-left corner
+layout(location = 1) in vec2 aUV;    // UV into the font atlas (for "glyph" mode)
 layout(location = 2) in vec3 aColor;
 layout(location = 3) in float aAlpha;
-layout(location = 4) in float aMode; // 0 = сэмплировать атлас, 1 = процедурное "чернильное пятно"
+layout(location = 4) in float aMode; // 0 = sample the atlas, 1 = procedural "ink stain"
 
 uniform vec2 screenSize;
 
@@ -26,7 +16,7 @@ out vec2 vUV;
 out vec3 vColor;
 out float vAlpha;
 out float vMode;
-out vec2 vScreenPos; // для процедурного шума пятна (см. text.frag)
+out vec2 vScreenPos; // for the stain's procedural noise (see text.frag)
 
 void main()
 {

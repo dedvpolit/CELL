@@ -1,19 +1,8 @@
 #version 330 core
 
-// ============================================================================
-// Скиннинг (skeletal animation) — для моделей, загруженных через
-// SkinnedModel.h/.cpp (glTF, cgltf). Отдельный, самостоятельный шейдер, а
-// не ветка в scene.vert: там и так уже плотно (viewmodel-факел, частицы,
-// пламя), а скиннинг — принципиально другой тип геометрии (у обычной
-// сцены всё либо статично, либо строится на CPU каждый кадр целиком, а
-// тут одна и та же топология каждый кадр просто ПЕРЕГИБАЕТСЯ по костям).
-//
-// aJoints/aWeights — стандартная схема glTF: до 4 костей влияют на одну
-// вершину, вклад каждой — соответствующий вес (в сумме = 1.0). Итоговая
-// матрица трансформации вершины — взвешенная сумма (а не взвешенное
-// среднее позиций — это стандартный, немного приближённый, но
-// повсеместно используемый способ, называется linear blend skinning).
-// ============================================================================
+// Skeletal skinning for glTF models (SkinnedModel), a standalone shader because it is a different
+// kind of geometry than scene.vert's. aJoints/aWeights follow glTF: up to 4 bones per vertex,
+// weights sum to 1; the transform is a weighted sum of bone matrices (linear blend skinning).
 
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
@@ -24,16 +13,12 @@ layout(location = 5) in vec2 aUV;
 
 uniform mat4 view;
 uniform mat4 projection;
-// Мировая трансформация ВСЕГО существа целиком (позиция/поворот в
-// лабиринте) — отдельно от скиннинга (который двигает кости ВНУТРИ
-// модели, в её локальном пространстве).
+// World transform for the whole creature (position/rotation in the maze); separate from skinning,
+// which moves bones inside the model, in its local space.
 uniform mat4 model;
 
-// boneMatrices — уже включают в себя inverse bind matrix (см.
-// SkinnedModel::sampleAnimation() — считается на CPU один раз в кадр для
-// ВСЕХ вершин сразу, а не здесь по одной на вершину). MAX_BONES=64 — с
-// запасом для простого гуманоидного рига (в THE WRAPPED, например,
-// ожидается заметно меньше).
+// boneMatrices already include the inverse bind matrix (computed on the CPU once per frame for all
+// vertices, not here per vertex). MAX_BONES = 64 leaves headroom for a simple humanoid rig.
 #define MAX_BONES 64
 uniform mat4 boneMatrices[MAX_BONES];
 
@@ -54,12 +39,10 @@ void main()
     vec4 worldPos4 = model * skinnedPos;
 
     vWorldPos = worldPos4.xyz;
-    // mat3(skinMatrix) корректно вращает нормаль только пока кости не
-    // масштабируют геометрию неравномерно (обычный случай для риггинга
-    // персонажей) — если понадобится точная normal-matrix (инверс-
-    // транспонированная), можно посчитать её на CPU так же, как и сам
-    // skinMatrix, но для типичного гуманоидного рига разница на глаз
-    // будет незаметна.
+    // mat3(skinMatrix) rotates the normal correctly as long as the bones do not scale geometry
+    // non-uniformly (typical for character rigging). An exact normal matrix (inverse-transpose)
+    // could be computed on the CPU like skinMatrix, but for a typical humanoid rig the visual
+    // difference is negligible.
     vNormal = normalize(mat3(model) * mat3(skinMatrix) * aNormal);
     vColor = aColor;
     vUV = aUV;

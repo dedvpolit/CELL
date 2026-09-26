@@ -3,7 +3,7 @@ in vec2 vUV;
 out vec4 FragColor;
 
 uniform sampler2D uMapTex;
-uniform int   uMode;  // 0 = сэмплировать карту, иначе = плоский цвет
+uniform int   uMode;  // 0 = sample the map, otherwise = flat color
 uniform vec3  uColor;
 uniform float uAlpha;
 
@@ -11,12 +11,10 @@ void main()
 {
     if (uMode == 0)
     {
-        // uMapTex теперь RGBA8 (см. MinimapFog::uploadMapTexture): R —
-        // как раньше, 1.0=стена/0.0=пол; G — тип среза угла клетки (Шаг
-        // 1, см. WallShapes::CornerCut: 0=None,1=SW,2=SE,3=NE,4=NW); B —
-        // стала ли эта floor-клетка полом именно от расширения коридора
-        // (CorridorWidth); A — форсирован ли этот срез как часть
-        // диагональной "лестницы" (DiagonalCorridors, см. историю правок).
+        // uMapTex is RGBA8: R is 1.0 = wall / 0.0 = floor; G is the cell's corner-cut type
+        // (WallShapes::CornerCut: 0 = None, 1 = SW, 2 = SE, 3 = NE, 4 = NW); B is whether this
+        // floor cell became floor through corridor widening; A is whether this cut was forced as
+        // part of a diagonal chain.
         vec4 cellData = texture(uMapTex, vUV);
         float wall = cellData.r;
         int cutType = int(round(cellData.g * 255.0));
@@ -25,21 +23,14 @@ void main()
 
         vec3 floorColor = vec3(0.10, 0.10, 0.13);
         vec3 wallColor  = vec3(1.0, 1.0, 1.0);
-        // Срезанные углы подсвечены отдельным цветом — иначе на
-        // debug-карте их не отличить от обычной прямой стены (см.
-        // историю правок: раньше карта показывала только бит "стена/не
-        // стена", а срезы/колонны были невидимы).
-        vec3 chamferColor = vec3(1.0, 0.65, 0.15); // оранжевый — обычный (случайный) срез
-        // Срез, форсированный диагональной цепочкой — отдельный, ярче и
-        // "холоднее" цвет: без этого цепочку среза не отличить на глаз
-        // от рассыпанных по карте случайных одиночных срезов, хотя это
-        // качественно другая вещь (см. DiagonalCorridors.h).
-        vec3 diagonalChainColor = vec3(1.0, 0.15, 0.85); // маджента
-        // Расширенный коридор — своя floor-клетка, но отличная от
-        // "изначально было полом" (CorridorWidth, см. историю правок:
-        // без этого ширину коридора физически невозможно было бы
-        // отличить от штатной ширины лабиринта на debug-карте).
-        vec3 widenedFloorColor = vec3(0.30, 0.65, 1.0); // яркий голубой
+        vec3 chamferColor = vec3(1.0, 0.65, 0.15); // orange — a regular (random) chamfer
+        // A chamfer forced by a diagonal chain gets its own brighter, cooler color: otherwise a
+        // chain would be indistinguishable from scattered random chamfers although it is a
+        // qualitatively different thing.
+        vec3 diagonalChainColor = vec3(1.0, 0.15, 0.85); // magenta
+        // A widened corridor is its own floor kind, distinct from originally-floor cells: otherwise
+        // corridor width could not be told apart from the maze's normal width on the debug map.
+        vec3 widenedFloorColor = vec3(0.30, 0.65, 1.0); // bright cyan
 
         vec3 c = mix(floorColor, wallColor, wall);
         if (wall > 0.5 && cutType != 0)

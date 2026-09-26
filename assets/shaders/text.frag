@@ -10,10 +10,8 @@ out vec4 fragColor;
 
 uniform sampler2D fontAtlas;
 
-// Тот же простой hash, что используется по всему движку для
-// детерминированного (не мерцающего по кадрам, т.к. вход — только
-// экранная позиция клетки, без uTime) псевдослучайного узора — см.
-// аналогичные hash() в scene.vert/ascii_post.frag.
+// The same simple hash used across the engine for a deterministic pseudo-random pattern; it does
+// not flicker between frames because the input is only the screen position, no uTime.
 float hash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
 }
@@ -22,24 +20,18 @@ void main()
 {
     if (vMode > 1.5)
     {
-        // Сплошная заливка (подсветка выбранной строки журнала и т.п.) —
-        // без шума, без атласа, просто цвет*alpha. См. TextRenderer::drawRect().
         fragColor = vec4(vColor, vAlpha);
         return;
     }
 
     if (vMode > 0.5)
     {
-        // Испорченное слово дневника (см. Diaries.h: ~слово~) — вместо
-        // реальных букв рисуем процедурное "чернильное пятно": рваный,
-        // неровный край (не сплошной прямоугольник) той же формы/размера,
-        // что занимало бы слово, будто текст выцвел/расплылся. Тот же
-        // смысл, что раньше давал PickDenseGlyph() (шумовой узор из
-        // плотных ASCII-символов) в старой сетке — здесь эквивалент на
-        // новом слое, не завязанный на старый битмап-атлас AsciiEffect.
+        // A corrupted diary word (~word~): instead of real letters, draw a procedural "ink stain":
+        // a ragged, uneven edge (not a solid rectangle) of the same size and shape the word would
+        // occupy, as if the text faded or smeared.
         float n  = hash(floor(vScreenPos * 0.35));
         float n2 = hash(floor(vScreenPos * 0.12) + 17.0);
-        float density = 0.55 + 0.30 * n2; // неровная граница пятна, не идеальный прямоугольник
+        float density = 0.55 + 0.30 * n2; // an uneven stain edge, not a perfect rectangle
         if (n > density) discard;
 
         fragColor = vec4(vColor * (0.55 + 0.35 * n), vAlpha);
